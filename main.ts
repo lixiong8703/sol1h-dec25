@@ -19,18 +19,23 @@
 //     (6h/12h/24h returns), buys issued best-score first, per-name target capped
 //     at 23% so price drift between rebalances stays under the 25% weight cap.
 //   * Turnover is taxed 10 bps fee + 5 bps slippage + pool price impact on every
-//     fill, so rebalancing happens every 5 bars behind a 1.8%-of-equity
-//     deadband, selection is mildly sticky, and any order whose estimated
-//     impact exceeds ~60 bps is shrunk to fit that budget.
+//     fill, so rebalancing happens every 5 bars behind a 2.5%-of-equity
+//     deadband, selection is mildly sticky, the between-rebalance idle-cash
+//     check only ever buys, and any order whose estimated impact exceeds
+//     ~60 bps is shrunk to fit that budget.
 //   * A drawdown brake (peak equity never resets, resume only on recovery to
-//     96.5% of peak, plus an absolute equity floor) and per-position stop /
-//     trailing exits with cooldowns protect the 25% drawdown guardrail.
-//   * A tail-aware min-trades insurance guarantees the 8-trade guardrail even in
-//     a dead market: small probe round-trips from bar 36 (never while the brake
-//     is on, never sold early by a rebalance), last probe start by bar 64, and a
-//     buy-only top-up at bar 64 if the count is still short. That timing assumes
-//     the 72-bar final window; on the longer dev window it simply fires early
-//     and harmlessly, and only if natural trading has not already cleared 8.
+//     96% of peak, plus an absolute equity floor) and per-position stop /
+//     trailing exits with absolute cooldowns (a cooled-down name is never
+//     backfilled into the target set) protect the 25% drawdown guardrail.
+//   * A tail-aware min-trades insurance covers the 8-trade guardrail even in a
+//     dead market, counting confirmed fills only (rejected orders never count):
+//     small probe round-trips in unheld names from bar 36 (never while the
+//     brake is on; the sell is scheduled only after the buy fill is confirmed
+//     and is capped at the exact probe quantity, retried if rejected), last
+//     probe start by bar 60, and a buy-only top-up from bar 62 that retries
+//     every bar until confirmed fills reach 9. That timing assumes the 72-bar
+//     final window; on the longer dev window it simply fires early and
+//     harmlessly, and only if natural trading has not already cleared 8.
 //
 // Deterministic by construction: no clock, no randomness, no network, no env;
 // every tie breaks on symbol name. Orders decided on bar k fill at bar k+1's
@@ -54,7 +59,7 @@ const HISTORY_FOR_SIGNAL = 13; // bars of closes needed before ranking symbols
 const EXPOSURE_BY_BREADTH = [0.35, 0.45, 0.6, 0.8, 0.88, 0.92, 0.95, 0.97];
 const MAX_NAME_WEIGHT = 0.23; // hard cap is 25%; leave 2pp for drift to next fill
 const REBALANCE_EVERY = 5; // bars between full rebalances
-const DEADBAND_FRAC = 0.018; // ignore target drifts under 1.8% of equity
+const DEADBAND_FRAC = 0.025; // ignore target drifts under 2.5% of equity
 const DEADBAND_MIN_USDC = 150; // ...and under 150 USDC, whichever is larger
 const IMPACT_BUDGET_BPS = 60; // shrink orders whose pool impact would exceed this
 const SLIPPAGE_CAP_BPS = 600; // max move from latest close we accept on a fill
@@ -63,7 +68,7 @@ const RANK_TILT = 0.15; // per-rank weight tilt inside the selected set
 const STOP_SLIPPAGE_CAP_BPS = 700; // exits accept more; being stuck is worse
 
 const DD_BRAKE_TRIGGER = 0.09; // pause (cap exposure) at 9% drawdown from peak
-const DD_BRAKE_RESUME = 0.965; // resume only when equity recovers to 96.5% of peak
+const DD_BRAKE_RESUME = 0.96; // resume only when equity recovers to 96% of peak
 const DD_BRAKE_EXPOSURE_CAP = 0.35;
 const EQUITY_FLOOR_FRAC = 0.85; // below 85% of starting capital, cap harder
 const EQUITY_FLOOR_EXPOSURE_CAP = 0.2;
@@ -75,11 +80,12 @@ const STOP_COOLDOWN_BARS = 12;
 const TRAIL_COOLDOWN_BARS = 8;
 
 const MIN_TRADES = 8; // guardrail
+const MIN_TRADES_TARGET = MIN_TRADES + 1; // aim one spare over the guardrail
 const PROBE_FROM_BAR = 36; // min-trades insurance starts probing here
-const PROBE_LAST_START_BAR = 64; // a probe is buy + sell 2 bars later; 64+2 < 72
+const PROBE_LAST_START_BAR = 60; // probe buy fills next bar, sells 2 bars on; done by 63
 const PROBE_HOLD_BARS = 2;
 const PROBE_FRAC = 0.012; // ~120 USDC on 10k capital: real, but cheap
-const TOPUP_BAR = 64; // buy-only top-up deadline if still short of MIN_TRADES
+const TOPUP_BAR = 62; // from here, buy-only top-up retries every bar until filled
 const TOPUP_FRAC = 0.01;
 
 const USDC = 1_000_000n; // quote units per USDC (6 decimals)
@@ -98,10 +104,12 @@ const tracks = new Map<string, SymbolTrack>();
 let initialEquity = 0n;
 let peakEquity = 0n;
 let brakeOn = false;
-let filledTrades = 0; // fills the harness has reported back to us
-let ordersSent = 0; // orders we have issued (fills lag one bar)
-let probeSymbol: string | null = null;
+let filledTrades = 0; // confirmed fills only; rejected orders never count
+let probePendingSymbol: string | null = null; // probe buy issued, fill unconfirmed
+let probeSymbol: string | null = null; // probe buy confirmed filled
+let probeQty = 0n; // exact quantity the probe bought; only this is ever sold
 let probeSellBar = -1; // scored bar at which the probe is sold back
+let probeSellPending = false; // probe sell issued, fill unconfirmed
 let lastRebalanceBar = -100;
 
 function track(symbol: string): SymbolTrack {
@@ -189,17 +197,12 @@ function targetWeights(state: BarsState, ranked: Ranked[], bar: number): Map<str
     const sb = b.score + (state.positions.has(b.symbol) ? HELD_BONUS : 0);
     return sb - sa || (a.symbol < b.symbol ? -1 : 1);
   });
+  // Cooldown is absolute: a name that just stopped out is never backfilled
+  // into the set, even if that shrinks it below n. The cap-and-redistribute
+  // below then pushes the tier exposure onto the surviving names (up to the
+  // 23% per-name cap); any remainder stays in cash until cooldowns expire.
   const eligible = sticky.filter((r) => bar >= track(r.symbol).cooldownUntil);
   const picked = eligible.slice(0, n);
-  // If cooldowns starve the set, backfill with the best cooled-down names
-  // rather than dropping below the exposure tier (cash drag is the bigger sin),
-  // but never backfill a name that just stopped out this very stretch.
-  if (picked.length < n) {
-    for (const r of sticky) {
-      if (picked.length >= n) break;
-      if (!picked.some((p) => p.symbol === r.symbol)) picked.push(r);
-    }
-  }
 
   const weights = new Map<string, number>();
   if (picked.length === 0) return weights;
@@ -268,7 +271,6 @@ function buy(book: OrderBook, state: BarsState, symbol: string, want: bigint): b
     max_slippage_bps: SLIPPAGE_CAP_BPS,
   });
   book.cashLeft -= amount;
-  ordersSent++;
   return true;
 }
 
@@ -278,6 +280,7 @@ function sellValue(
   symbol: string,
   wantValue: bigint,
   urgent: boolean,
+  qtyCap?: bigint, // hard quantity ceiling (probe sells never exceed probeQty)
 ): boolean {
   if (book.orders.length >= 10) return false;
   const pos = state.positions.get(symbol);
@@ -285,6 +288,7 @@ function sellValue(
   const value = state.value(symbol, pos.qty);
   if (value <= 0n) return false;
   let qty = wantValue >= value ? pos.qty : (pos.qty * wantValue) / value;
+  if (qtyCap !== undefined && qty > qtyCap) qty = qtyCap;
   if (qty <= 0n) return false;
   // Impact cap on sells: shrink the quantity the same linear way, unless this
   // is a stop exit, where leaving on time matters more than impact.
@@ -295,13 +299,15 @@ function sellValue(
       if (qty <= 0n) return false;
     }
   }
+  // Dust guard, same floor as buys: a sub-5-USDC sell (e.g. after impact
+  // shrink) risks a below_min_notional rejection and only pays fees.
+  if (state.value(symbol, qty) < MIN_NOTIONAL * 5n) return false;
   book.orders.push({
     side: 'sell',
     symbol,
     qty,
     max_slippage_bps: urgent ? STOP_SLIPPAGE_CAP_BPS : SLIPPAGE_CAP_BPS,
   });
-  ordersSent++;
   return true;
 }
 
@@ -414,33 +420,43 @@ function deployIdleCash(
   // Only act when cash is at least 8pp above what the tier intends to hold:
   // that gap is sell proceeds waiting, not a deliberate cash position.
   if (cashFrac <= 1 - targetExposure + 0.08) return;
-  rebalance(book, state, targets, ranked, alreadySold);
+  rebalance(book, state, targets, ranked, alreadySold, true); // buys only: never sell here
 }
 
 /**
  * Min-trades insurance. Natural trading (starter + rebalances + stops) clears
- * 8 trades in almost any market; this only fires when it has not. Probes are
- * small round-trips in a core name we do not already hold at size, sold back
- * exactly 2 bars later, and never started while the drawdown brake is on.
- * At bar 64 a buy-only top-up closes any remaining gap in one bar, so the
- * count is settled well inside a 72-bar final window.
+ * 8 trades in almost any market; this only fires when it has not. Counting is
+ * by confirmed fills only — an issued order that gets rejected must never
+ * stand in for a trade. Probes are small round-trips in a name we do not hold
+ * at all (core first), never started while the drawdown brake is on: the buy
+ * must be confirmed filled before any sell is scheduled, the sell is capped
+ * at the exact probe quantity, and a rejected sell is retried every bar.
+ * From bar 62 a buy-only top-up retries every bar until confirmed fills reach
+ * the target, leaving ~10 bars of retries inside a 72-bar final window.
  */
 function minTradesInsurance(book: OrderBook, state: BarsState, bar: number): void {
-  // Close a matured probe first.
-  if (probeSymbol !== null && bar >= probeSellBar) {
-    const value = positionValue(state, probeSymbol);
-    if (value > 0n) sellValue(book, state, probeSymbol, value, false);
-    probeSymbol = null;
-    probeSellBar = -1;
+  // Close a matured probe first; state clears only on a confirmed fill
+  // (handled in onBatch), so a rejected sell simply retries next bar.
+  if (probeSymbol !== null && bar >= probeSellBar && !probeSellPending) {
+    const value = state.value(probeSymbol, probeQty);
+    // Urgent slippage cap: the probe is ~120 USDC, filling matters more.
+    if (value > 0n && sellValue(book, state, probeSymbol, value, true, probeQty)) {
+      probeSellPending = true;
+    }
   }
-  const projected = Math.max(filledTrades, ordersSent);
-  if (projected >= MIN_TRADES + 1) return; // one spare over the guardrail
+  if (filledTrades >= MIN_TRADES_TARGET) return; // one spare over the guardrail
+  // A probe in flight blocks new insurance, except past the top-up deadline:
+  // there a stuck probe sell must not starve the count.
+  if ((probeSymbol !== null || probePendingSymbol !== null) && bar < TOPUP_BAR) return;
 
-  if (bar >= TOPUP_BAR && probeSymbol === null) {
-    // Buy-only top-up: split the shortfall across core names under the cap.
-    let shortfall = MIN_TRADES + 1 - projected;
+  if (bar >= TOPUP_BAR) {
+    // Buy-only top-up, retried every bar: rejected buys do not reduce the
+    // shortfall, because filledTrades only moves on confirmed fills. Core
+    // names first, then the rest, so a capped-out name cannot block the count.
+    let shortfall = MIN_TRADES_TARGET - filledTrades;
     const equity = equityUsdc(state);
-    for (const symbol of CORE) {
+    const names = [...CORE, ...[...state.symbols.keys()].filter((s) => !CORE.includes(s)).sort()];
+    for (const symbol of names) {
       if (shortfall <= 0) break;
       if (!state.symbols.has(symbol)) continue;
       const amount = BigInt(Math.round(TOPUP_FRAC * equity)) * USDC;
@@ -450,36 +466,53 @@ function minTradesInsurance(book: OrderBook, state: BarsState, bar: number): voi
   }
 
   if (bar < PROBE_FROM_BAR || bar > PROBE_LAST_START_BAR) return;
-  if (brakeOn || probeSymbol !== null) return; // never probe into a drawdown
-  // Project whether natural cadence can still clear the guardrail by bar 64;
-  // probe only when the remaining bars make it doubtful.
-  const barsLeft = PROBE_LAST_START_BAR - bar;
-  if (projected + Math.floor(barsLeft / REBALANCE_EVERY) >= MIN_TRADES + 1) return;
+  if (brakeOn) return; // never probe into a drawdown
+  // Project whether natural cadence can still clear the guardrail by the
+  // top-up deadline; probe only when the remaining bars make it doubtful.
+  const barsLeft = TOPUP_BAR - bar;
+  if (filledTrades + Math.floor(barsLeft / REBALANCE_EVERY) >= MIN_TRADES_TARGET) return;
 
-  const equity = Number(state.equity);
-  for (const symbol of CORE) {
+  const names = [...CORE, ...[...state.symbols.keys()].filter((s) => !CORE.includes(s)).sort()];
+  for (const symbol of names) {
     if (!state.symbols.has(symbol)) continue;
-    const held = Number(positionValue(state, symbol)) / equity;
-    if (held > 0.05) continue; // probe in a name we barely hold, so the sell is clean
+    if (positionValue(state, symbol) > 0n) continue; // unheld names only: no hijack
+    if (bar < track(symbol).cooldownUntil) continue; // cooldown is absolute
     const amount = BigInt(Math.round(PROBE_FRAC * equityUsdc(state))) * USDC;
     if (buy(book, state, symbol, amount)) {
-      probeSymbol = symbol;
-      probeSellBar = bar + PROBE_HOLD_BARS;
+      // Not a probe yet: probeSymbol is set only when the fill is confirmed.
+      probePendingSymbol = symbol;
       break;
     }
   }
 }
 
 function onBatch(state: BarsState, batch: Batch): OrderInput[] {
+  const bar = state.seq - state.warmupBars; // scored-bar index, 0-based
   for (const fill of batch.fills) {
     if (fill.status === 'filled') filledTrades++;
+    // Probe lifecycle resolves only on confirmed fills: a rejected probe buy
+    // never becomes a probe (nothing of ours to sell), a rejected probe sell
+    // keeps the probe alive for a retry next bar.
+    if (probePendingSymbol !== null && fill.symbol === probePendingSymbol && fill.side === 'buy') {
+      if (fill.status === 'filled') {
+        probeSymbol = probePendingSymbol;
+        probeQty = BigInt(fill.qty);
+        probeSellBar = bar + PROBE_HOLD_BARS - 1; // sell decided 2 bars after buy decision
+      }
+      probePendingSymbol = null;
+    } else if (probeSellPending && fill.symbol === probeSymbol && fill.side === 'sell') {
+      probeSellPending = false;
+      if (fill.status === 'filled') {
+        probeSymbol = null;
+        probeQty = 0n;
+        probeSellBar = -1;
+      }
+    }
   }
-  for (const bar of batch.bars) {
-    track(bar.symbol).closes.push(Number(BigInt(bar.c)));
+  for (const b of batch.bars) {
+    track(b.symbol).closes.push(Number(BigInt(b.c)));
   }
   if (state.warmingUp) return []; // orders on warm-up bars are rejected anyway
-
-  const bar = state.seq - state.warmupBars; // scored-bar index, 0-based
   updateBrake(state);
   const book: OrderBook = { orders: [], cashLeft: state.cash };
 
@@ -496,15 +529,19 @@ function onBatch(state: BarsState, batch: Batch): OrderInput[] {
   const hasSignal = ranked.length >= 3;
 
   if (!hasSignal) {
-    // No warm-up: 60% core starter on the first tradable bar, then hold it
-    // (stops still run) until enough history exists to rank symbols.
+    // No warm-up: 60% core starter, retried per name on every bar until the
+    // signal exists. A rejected starter buy leaves that name flat, so the
+    // next bar simply tries again; a name already at size is left alone
+    // (2pp drift tolerance), and a stopped-out name waits out its cooldown.
     const sold = stopExits(book, state, bar);
-    if (state.positions.size === 0 && bar <= 2) {
-      const equity = equityUsdc(state);
-      for (const symbol of CORE) {
-        if (!state.symbols.has(symbol) || sold.has(symbol)) continue;
-        buy(book, state, symbol, BigInt(Math.round(STARTER_EACH * equity)) * USDC);
-      }
+    const equity = equityUsdc(state);
+    for (const symbol of CORE) {
+      if (!state.symbols.has(symbol) || sold.has(symbol)) continue;
+      if (bar < track(symbol).cooldownUntil) continue;
+      const heldFrac = equity > 0 ? Number(positionValue(state, symbol)) / 1_000_000 / equity : 0;
+      if (heldFrac >= STARTER_EACH - 0.02) continue; // already at starter size
+      const deficit = BigInt(Math.round((STARTER_EACH - heldFrac) * equity)) * USDC;
+      buy(book, state, symbol, deficit);
     }
     minTradesInsurance(book, state, bar);
     return book.orders;
@@ -519,6 +556,9 @@ function onBatch(state: BarsState, batch: Batch): OrderInput[] {
     for (const [symbol, w] of targets) targets.set(symbol, (w * cap) / total);
   }
 
+  // A stop exit triggers a same-bar rebalance so proceeds rotate immediately;
+  // closing this bypass was tested (R4 variants A/C) and made dev PnL and
+  // fees worse, so it stays. The idle-cash check below is buys-only instead.
   const dueRebalance = bar - lastRebalanceBar >= REBALANCE_EVERY || sold.size > 0;
   if (dueRebalance) {
     rebalance(book, state, targets, ranked, sold);

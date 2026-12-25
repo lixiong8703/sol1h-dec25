@@ -16,14 +16,18 @@ window, so total exposure follows market breadth exactly: count symbols (of 7)
 with a positive volatility-damped momentum score (6h/12h/24h returns) and step
 exposure from a 35% floor at breadth 0 to 97% at breadth 7 (80%+ from breadth
 3). Before 13 bars of history exist there is no signal, so the bot opens a 60%
-core starter (SOL/WETH/JITOSOL at 20% each) instead of sitting in cash.
-Selection inside the exposure budget is rank-tilted momentum, per-name target
-capped at 23% (cap is 25%). Rebalancing runs every 5 bars behind a deadband,
-orders are shrunk to a ~60 bps pool-impact budget, and buys are issued
-best-score first. A drawdown brake (9% from a never-resetting peak, resume at
-96.5% of peak, absolute equity floor) plus per-position stop/trailing exits
-with cooldowns protect the max-drawdown guardrail; a tail-aware probe/top-up
-insurance guarantees the 8-trade minimum even in a dead market.
+core starter (SOL/WETH/JITOSOL at 20% each, retried per name until filled)
+instead of sitting in cash. Selection inside the exposure budget is
+rank-tilted momentum, per-name target capped at 23% (cap is 25%). Rebalancing
+runs every 5 bars behind a 2.5%-of-equity deadband, the between-rebalance
+idle-cash check only buys, orders are shrunk to a ~60 bps pool-impact budget,
+and buys are issued best-score first. A drawdown brake (9% from a
+never-resetting peak, resume at 96% of peak, absolute equity floor) plus
+per-position stop/trailing exits with absolute cooldowns (never backfilled)
+protect the max-drawdown guardrail; a tail-aware probe/top-up insurance that
+counts confirmed fills only covers the 8-trade minimum even in a dead market
+(probes only in unheld names, sell capped at the exact probe quantity and
+retried if rejected, top-up retries every bar from bar 62).
 
 ## Honest limitations
 
